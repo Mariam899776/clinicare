@@ -1,0 +1,127 @@
+# CliniCare — نظام حجز مواعيد للعيادات
+
+Full-stack appointment booking system for small clinics, built for the Egyptian market:
+Arabic RTL interface, Egyptian phone validation, and a booking flow that takes under a minute.
+
+A patient picks a doctor, sees only the slots that are actually free, books, and gets a
+reference number. The clinic manages everything from an admin dashboard: bookings and their
+statuses, doctors, working hours, days off, and clinic info.
+
+## Features
+
+**Patient side**
+- Browse doctors by specialty with bios and consultation fees
+- Live availability: slots are generated from each doctor's weekly schedule, minus booked
+  slots, days off, and past times (Africa/Cairo timezone)
+- Book in 4 steps, instant confirmation with a `CLN-XXXXXX` reference
+- Look up a booking with ref + phone, and cancel it — the slot frees up immediately
+- Optional email field: the patient gets an automatic reminder before the appointment
+- Fully responsive, Arabic RTL, works on any phone
+
+**Admin side** (`/admin.html`)
+- First visit sets the admin password (PBKDF-style scrypt hash; the password is never stored
+  in plain text and never known by anyone else)
+- Dashboard: today's bookings, upcoming, totals
+- All bookings with day/status filters; move a booking through its lifecycle:
+  confirmed → arrived / no-show / cancelled
+- Manage doctors (add, edit, temporarily disable), weekly schedules (day, from–to, visit
+  length), and one-off days off
+- Edit clinic name, phone, address, and the public about text
+- Change the admin password
+
+**Engineering**
+- Double-booking is impossible by construction: a partial unique index on
+  `(doctor_id, day, start_min)` over non-cancelled bookings, plus an availability
+  re-check inside the request — tested with a race test
+- Per-IP rate limiting on booking and login endpoints
+- Security headers: CSP (no inline scripts/styles), X-Frame-Options, nosniff
+- httpOnly, SameSite=Strict admin session cookies
+- Input validation on every endpoint; Arabic error messages
+- Reminder worker: every 5 minutes finds confirmed bookings in the next 24 hours and emails
+  a reminder (Gmail SMTP via env vars; without them it runs in log-only mode, so the demo
+  costs nothing)
+- gzip compression, long-lived caching for static assets, WAL-mode SQLite
+
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| Backend | Node.js 20+, Express 4 |
+| Database | SQLite (better-sqlite3), WAL mode |
+| Frontend | Vanilla HTML/CSS/JS, Cairo font, no framework |
+| Email | Nodemailer (optional, env-configured) |
+| Tests | node:test + fetch against a live server, 12 tests |
+
+## Data model
+
+```
+doctors    (id, name, specialty, bio, fee, active)
+schedules  (id, doctor_id → doctors, weekday 0-6, start_min, end_min, slot_minutes)
+time_off   (id, doctor_id → doctors, day)
+bookings   (id, ref UNIQUE, doctor_id → doctors, day, start_min,
+            patient_name, patient_phone, patient_email, notes,
+            status ∈ confirmed|arrived|cancelled|no_show, reminded_at, created_at)
+  UNIQUE INDEX (doctor_id, day, start_min) WHERE status != 'cancelled'
+settings   (key, value)          -- clinic info, admin password hash
+admin_sessions (token, created_at, expires_at)
+```
+
+## API
+
+Public:
+- `GET  /api/clinic` — clinic info
+- `GET  /api/doctors` — active doctors
+- `GET  /api/doctors/:id/availability` — next bookable days with free slots
+- `POST /api/bookings` — create a booking (`201` + ref, `409` if the slot is gone)
+- `POST /api/bookings/lookup` — find a booking by ref + phone
+- `POST /api/bookings/:ref/cancel` — cancel by ref + phone
+
+Admin (cookie session):
+- `POST /api/admin/login` — first call sets the password
+- `GET  /api/admin/summary` · `GET /api/admin/bookings?day=&status=`
+- `POST /api/admin/bookings/:id/status`
+- `GET|POST /api/admin/doctors` · `POST /api/admin/doctors/:id`
+- `POST /api/admin/schedules` · `POST /api/admin/schedules/:id/delete`
+- `POST /api/admin/timeoff` · `POST /api/admin/timeoff/:id/delete`
+- `GET|POST /api/admin/settings` · `POST /api/admin/password`
+
+## Run locally
+
+```bash
+npm install
+npm start          # http://localhost:3000 — admin at /admin.html
+npm test           # 12 tests: slots, booking race, auth, admin CRUD, rate limit
+```
+
+Environment variables (all optional):
+- `PORT` (default 3000), `DB_PATH` (default `./data/clinicare.db`)
+- `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `NOTIFY_FROM` — enable real email reminders
+
+## Deployment
+
+Deployed on Railway: `npm start` runs the server; a persistent volume holds the SQLite
+database at `DB_PATH=/data/clinicare.db`.
+
+## Design decisions worth talking about
+
+- **Minutes-from-midnight** for slots (`start_min`) keeps comparisons and the unique index
+  trivial, and sidesteps timezone bugs; Cairo local time is resolved with `Intl` only at
+  the edges.
+- **Availability is recomputed, never stored** — there is no "slots table" to drift out of
+  sync with bookings.
+- **The unique partial index is the safety net**, the in-request availability check is the
+  UX; even if two requests race past the check, the database rejects the second insert.
+- **First-run password** pattern means no default credentials exist anywhere.
+
+## Screenshots
+
+| Home | Mobile | Admin login |
+|---|---|---|
+| ![home](screenshots/home.png) | ![mobile](screenshots/mobile.png) | ![admin](screenshots/admin-login.png) |
+
+## Roadmap
+
+- WhatsApp reminders via the WhatsApp Business API
+- Patient accounts with booking history
+- Per-doctor analytics (busiest days, no-show rate)
+- Multi-clinic tenancy
